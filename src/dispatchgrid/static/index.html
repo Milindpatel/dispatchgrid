@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dispatchgrid · live dispatch</title>
+<style>
+  :root { --bg:#0f1216; --panel:#171b21; --line:#262c35; --text:#d9dee5; --muted:#8a94a3;
+          --avail:#3ecf8e; --busy:#f5a524; --pending:#ff5d5d; --route:#5aa9ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:13px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:baseline; gap:14px; padding:12px 18px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:15px; margin:0; letter-spacing:.02em; }
+  header .muted { color:var(--muted); }
+  #conn { margin-left:auto; font-size:12px; }
+  main { display:grid; grid-template-columns:1fr 320px; height:calc(100vh - 46px); }
+  #mapwrap { position:relative; }
+  canvas { width:100%; height:100%; display:block; }
+  aside { border-left:1px solid var(--line); background:var(--panel); padding:14px; overflow:auto; }
+  .kpis { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:14px; }
+  .kpi { border:1px solid var(--line); border-radius:6px; padding:8px 10px; }
+  .kpi b { display:block; font-size:18px; font-variant-numeric:tabular-nums; }
+  .kpi span { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.06em; }
+  h2 { font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:16px 0 6px; }
+  .legend div { display:flex; align-items:center; gap:8px; margin:3px 0; color:var(--muted); }
+  .dot { width:10px; height:10px; border-radius:50%; display:inline-block; }
+  #log { font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; color:var(--muted); }
+  #log div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #log .k { color:var(--text); }
+</style>
+</head>
+<body>
+<header>
+  <h1>dispatchgrid</h1><span class="muted">batch-optimal courier dispatch · live</span>
+  <span id="conn" class="muted">connecting…</span>
+</header>
+<main>
+  <div id="mapwrap"><canvas id="map"></canvas></div>
+  <aside>
+    <div class="kpis">
+      <div class="kpi"><span>Available</span><b id="k-avail">–</b></div>
+      <div class="kpi"><span>On a job</span><b id="k-busy">–</b></div>
+      <div class="kpi"><span>Waiting orders</span><b id="k-pending">–</b></div>
+      <div class="kpi"><span>Delivered</span><b id="k-done">–</b></div>
+      <div class="kpi"><span>Mean wait</span><b id="k-wait">–</b></div>
+      <div class="kpi"><span>Last tick</span><b id="k-tick">–</b></div>
+    </div>
+    <h2>Legend</h2>
+    <div class="legend">
+      <div><i class="dot" style="background:var(--avail)"></i>available driver</div>
+      <div><i class="dot" style="background:var(--busy)"></i>driver on a job (line → target)</div>
+      <div><i class="dot" style="background:var(--pending);border-radius:2px"></i>order waiting for a driver</div>
+      <div><i class="dot" style="background:rgba(255,93,93,.35);border-radius:2px"></i>surge cell (shade = multiplier)</div>
+    </div>
+    <h2>Event stream</h2>
+    <div id="log"></div>
+  </aside>
+</main>
+<script>
+const BOX = { latLo: 43.62, latHi: 43.72, lonLo: -79.48, lonHi: -79.33 };
+const cv = document.getElementById('map'), ctx = cv.getContext('2d');
+let state = { drivers: new Map(), orders: [], surge: [], stats: {}, runs: [] };
+
+function resize() {
+  const r = cv.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  cv.width = r.width * dpr; cv.height = r.height * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); draw();
+}
+function xy(lat, lon) {
+  const r = cv.getBoundingClientRect();
+  return [ (lon - BOX.lonLo) / (BOX.lonHi - BOX.lonLo) * r.width,
+           (BOX.latHi - lat) / (BOX.latHi - BOX.latLo) * r.height ];
+}
+function draw() {
+  const r = cv.getBoundingClientRect();
+  ctx.clearRect(0, 0, r.width, r.height);
+  ctx.strokeStyle = '#1c2129'; ctx.lineWidth = 1;
+  for (let i = 1; i < 10; i++) {
+    ctx.beginPath(); ctx.moveTo(r.width * i / 10, 0); ctx.lineTo(r.width * i / 10, r.height); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, r.height * i / 10); ctx.lineTo(r.width, r.height * i / 10); ctx.stroke();
+  }
+  for (const c of state.surge) {
+    const [la0, lo0, la1, lo1] = c.bbox, [x0, y0] = xy(la1, lo0), [x1, y1] = xy(la0, lo1);
+    const a = Math.min(0.55, (c.multiplier - 1) / 2 * 0.55);
+    if (a <= 0) continue;
+    ctx.fillStyle = `rgba(255,93,93,${a})`; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    ctx.fillStyle = '#ffd0d0'; ctx.font = '11px ui-monospace,monospace';
+    ctx.fillText('×' + c.multiplier.toFixed(1), x0 + 4, y0 + 13);
+  }
+  const byDriver = new Map(state.orders.filter(o => o.driver_id).map(o => [o.driver_id, o]));
+  for (const d of state.drivers.values()) {
+    const job = byDriver.get(d.id);
+    if (!job) continue;
+    const [x, y] = xy(d.lat, d.lon);
+    const [tx, ty] = job.status === 'assigned' ? xy(job.pickup_lat, job.pickup_lon) : xy(job.dropoff_lat, job.dropoff_lon);
+    ctx.strokeStyle = job.status === 'assigned' ? 'rgba(90,169,255,.7)' : 'rgba(245,165,36,.45)';
+    ctx.setLineDash(job.status === 'assigned' ? [] : [4, 4]);
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(tx, ty); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  for (const o of state.orders) {
+    if (o.status !== 'pending') continue;
+    const [x, y] = xy(o.pickup_lat, o.pickup_lon);
+    ctx.fillStyle = '#ff5d5d'; ctx.fillRect(x - 4, y - 4, 8, 8);
+  }
+  for (const d of state.drivers.values()) {
+    const [x, y] = xy(d.lat, d.lon);
+    ctx.fillStyle = d.status === 'busy' ? '#f5a524' : '#3ecf8e';
+    ctx.beginPath(); ctx.arc(x, y, d.vehicle === 'van' ? 5 : d.vehicle === 'car' ? 4 : 3, 0, Math.PI * 2); ctx.fill();
+  }
+  kpis();
+}
+function kpis() {
+  let a = 0, b = 0;
+  for (const d of state.drivers.values()) d.status === 'busy' ? b++ : a++;
+  document.getElementById('k-avail').textContent = a;
+  document.getElementById('k-busy').textContent = b;
+  document.getElementById('k-pending').textContent = state.orders.filter(o => o.status === 'pending').length;
+  document.getElementById('k-done').textContent = state.stats.delivered ?? '–';
+  const w = state.stats.mean_wait_s; document.getElementById('k-wait').textContent = w ? (w / 60).toFixed(1) + 'm' : '–';
+  const run = state.runs[0]; document.getElementById('k-tick').textContent = run ? run.duration_ms.toFixed(1) + 'ms' : '–';
+}
+function applySnapshot(s) {
+  state.drivers = new Map(s.drivers.map(d => [d.id, d]));
+  state.orders = s.orders; state.surge = s.surge; state.stats = s.stats; state.runs = s.runs; draw();
+}
+let refetchPending = false;
+function refetchSoon() {
+  if (refetchPending) return; refetchPending = true;
+  setTimeout(async () => { refetchPending = false;
+    try { applySnapshot(await (await fetch('/v1/snapshot')).json()); } catch (e) {} }, 700);
+}
+function logEvent(e) {
+  if (e.kind === 'driver.moved') return;
+  const el = document.getElementById('log'), row = document.createElement('div');
+  const t = new Date().toLocaleTimeString();
+  const extra = e.data && e.data.pickup_eta_s ? ` eta ${(e.data.pickup_eta_s / 60).toFixed(1)}m` : '';
+  row.innerHTML = `${t} <span class="k">${e.kind}</span> ${(e.order_id || '').slice(0, 8)} ${e.driver_id || ''}${extra}`;
+  el.prepend(row); while (el.childNodes.length > 80) el.lastChild.remove();
+}
+function connect() {
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/v1/live');
+  const conn = document.getElementById('conn');
+  ws.onopen = () => conn.textContent = '● live';
+  ws.onclose = () => { conn.textContent = 'reconnecting…'; setTimeout(connect, 1500); };
+  let dirty = false;
+  ws.onmessage = (m) => {
+    const e = JSON.parse(m.data);
+    if (e.kind === 'snapshot') return applySnapshot(e.data);
+    logEvent(e);
+    if (e.kind === 'driver.moved') {
+      const d = state.drivers.get(e.driver_id);
+      if (d) { d.lat = e.data.lat; d.lon = e.data.lon; d.status = e.data.status; }
+      else if (e.data.status !== 'offline') refetchSoon();
+      if (!dirty) { dirty = true; requestAnimationFrame(() => { dirty = false; draw(); }); }
+    } else refetchSoon();
+  };
+}
+window.addEventListener('resize', resize);
+resize(); connect();
+</script>
+</body>
+</html>
